@@ -1,0 +1,300 @@
+{
+  "name": "Logistics Document AI \u2013 intake, extraction & review",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "q": "has:attachment (invoice OR \"bill of lading\" OR BOL) is:unread"
+        },
+        "options": {
+          "downloadAttachments": true
+        }
+      },
+      "id": "d86f2cbd-1c1b-4882-bdfa-f18fa37d15f2",
+      "name": "New email with documents",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "logistics-doc",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "a35d38f1-9611-47a1-9f6a-bcaf56c878a1",
+      "name": "Upload webhook (testing)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        220
+      ],
+      "webhookId": "117ed650-66ac-4064-be7a-e1cd026f0015"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turn every PDF/TXT attachment into its own item with the binary under \"file\".\nconst out = [];\nfor (const item of $input.all()) {\n  for (const [key, bin] of Object.entries(item.binary || {})) {\n    if (!/\\.(pdf|txt)$/i.test(bin.fileName || '')) continue;\n    out.push({\n      json: {\n        source: item.json.subject || 'webhook upload',\n        sender: item.json.from?.value?.[0]?.address || null,\n        fileName: bin.fileName,\n      },\n      binary: { file: bin },\n    });\n  }\n}\nreturn out;"
+      },
+      "id": "1d52bc4a-3094-472f-ade3-d3b5d7c3fe34",
+      "name": "Split attachments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DOC_API_URL }}/extract",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.SERVICE_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "file"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "id": "7c4e039b-392a-4653-8af7-23b368b3fe57",
+      "name": "Extract & validate (AI)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        100
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "afe0e21f-b083-4d41-a5b2-f52b3bceb2fd",
+              "leftValue": "={{ $json.needs_review }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f0d9eb12-7b3c-47f6-843b-97c56800851e",
+      "name": "Needs review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.SHEET_ID }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Processed"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Received": "={{ $now.toISO() }}",
+            "File": "={{ $json.file_name }}",
+            "Type": "={{ $json.data.doc_type }}",
+            "Number": "={{ $json.data.document_number }}",
+            "Date": "={{ $json.data.date }}",
+            "Shipper": "={{ $json.data.shipper.name }}",
+            "Consignee": "={{ $json.data.consignee.name }}",
+            "Origin": "={{ $json.data.origin }}",
+            "Destination": "={{ $json.data.destination }}",
+            "Total": "={{ $json.data.total }}",
+            "Currency": "={{ $json.data.currency }}",
+            "Weight kg": "={{ $json.data.total_weight_kg }}",
+            "PO": "={{ $json.data.po_number }}",
+            "Warnings": "={{ $json.issues.map(i => i.message).join('; ') }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "84198086-3b4a-424b-bbfa-3a247c471fca",
+      "name": "Log to Google Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        980,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $env.SLACK_REVIEW_CHANNEL }}"
+        },
+        "text": "=:warning: *Document needs review*: {{ $json.file_name }} ({{ $json.data.doc_type }} {{ $json.data.document_number || 'no number' }})\n{{ $json.issues.filter(i => i.severity === 'error').map(i => '\u2022 ' + i.message).join('\\n') }}",
+        "otherOptions": {}
+      },
+      "id": "491b48f7-d460-470e-991b-0faceb6a69bc",
+      "name": "Alert reviewer in Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        980,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $env.SLACK_REVIEW_CHANNEL }}"
+        },
+        "text": "=:x: *Extraction failed* for {{ $('Split attachments').item.json.fileName }}: {{ $json.error?.message || 'unknown error' }}",
+        "otherOptions": {}
+      },
+      "id": "5189bff8-1b5e-4cb3-8e85-00d203dd4f37",
+      "name": "Alert on failure",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        260
+      ]
+    }
+  ],
+  "connections": {
+    "New email with documents": {
+      "main": [
+        [
+          {
+            "node": "Split attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload webhook (testing)": {
+      "main": [
+        [
+          {
+            "node": "Split attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split attachments": {
+      "main": [
+        [
+          {
+            "node": "Extract & validate (AI)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract & validate (AI)": {
+      "main": [
+        [
+          {
+            "node": "Needs review?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert on failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs review?": {
+      "main": [
+        [
+          {
+            "node": "Alert reviewer in Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
